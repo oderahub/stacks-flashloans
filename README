@@ -1,0 +1,119 @@
+# Stacks Flash Loans (Clarity + Simnet)
+
+Flash loan reference implementation for Stacks covering STX and SIP-010 fungible tokens. Includes:
+- Flasher vault contract that lends assets and enforces same-tx repayment with fees
+- Mock SIP-010 token for local testing
+- Mock flash recipient implementing the required trait callbacks
+- TypeScript test suite powered by Clarinet WASM simnet and Vitest
+
+## Contracts
+
+- flasher
+  - Lends STX and SIP-010 tokens
+  - Calculates return amount using fee “pips” and enforces repayment in the same transaction
+  - Exposes:
+    - flash-stx(amount, recipient)
+    - flash-sip010(token, amount, recipient)
+
+- mock-token
+  - Minimal SIP-010-compatible FT for tests
+  - Exposes mint(amount, to) for local liquidity in simnet
+
+- mock-flash-recipient
+  - Example borrower implementing the flasher trait
+  - Shows how to perform actions and repay within the callback
+
+- Traits (names inferred from logs)
+  - flashloans-trait
+    - on-stx-flash(amount, return-amount) -> (response bool uint)
+    - on-sip010-flash(token, amount, return-amount) -> (response bool uint)
+  - sip-010-trait-ft-standard (SIP-010)
+
+## Fee model
+
+Return amount is computed as:
+- return = amount + floor(amount * fee_pips / 1_000_000)
+
+Observed defaults from the code paths:
+- STX_FLASH_FEES_PIPS = 5_000  → 0.5% fee (100_000 → 100_500)
+- SIP010_FLASH_FEES_PIPS = 10_000 → 1.0% fee (100_000 → 101_000)
+
+## Error codes
+
+- u103: Not repaid within callback / repayment check failed
+- u104: Recipient or token-level repayment failure bubbled up
+- u1: SIP-010 token.transfer error from the mock token (bubbled through)
+
+Tests currently assert u103 on failure paths.
+
+## How it works
+
+1. Lender transfers out the principal to the recipient.
+2. Lender immediately calls recipient’s on-…-flash callback with amount and computed return-amount.
+3. Recipient must repay within the same transaction:
+   - STX: transfer return-amount back to the flasher contract
+   - SIP-010: token.transfer return-amount back to the flasher contract
+4. If repayment check fails, the public function returns (err u103).
+
+## Quick start
+
+Prerequisites:
+- Node.js 18+
+- npm
+
+Install:
+- npm install
+
+Run tests:
+- npm test
+- Or verbose: npx vitest run --reporter verbose
+
+The tests use Clarinet’s WASM simnet (no separate Clarinet CLI needed).
+
+## Test suite overview
+
+Location:
+- tests/flashloans.test.ts
+
+What’s covered:
+- STX failure path returns err u103; balances unchanged for lender and recipient
+- SIP-010 failure path returns err u103; balances unchanged
+- Repeated failing attempts do not mutate balances
+- Asset map accessors are safe
+
+Success-path tests (repayment succeeds and events are emitted) are present but skipped to match current contract behavior.
+
+## Implementing your own recipient
+
+Your contract must implement the flashloans-trait and repay inside the callback. Example shape:
+
+```clarity
+(impl-trait .flashloans-trait)
+
+(define-public (on-stx-flash (amount uint) (return-amount uint))
+  (begin
+    ;; do work with borrowed STX
+    ;; repay:
+    (try! (stx-transfer? return-amount tx-sender (contract-principal .flasher)))
+    (ok true)
+  )
+)
+
+(define-public (on-sip010-flash (token <sip-010-trait>) (amount uint) (return-amount uint))
+  (begin
+    ;; do work with borrowed tokens
+    ;; repay:
+    (try! (contract-call? token transfer return-amount tx-sender (contract-principal .flasher) none))
+    (ok true)
+  )
+)
+```
+
+Note: In tests, the flasher transfers tokens to the contract (contract-of recipient). Adjust your repayment sender accordingly if you accept to a different principal.
+
+## Local tips
+
+- Simnet state is recreated per test file run, but tests mint and fund in beforeEach to avoid reliance on exact totals.
+- If you change fee constants or error codes, update the tests accordingly.
+- To inspect simnet asset balances in tests, use simnet.getAssetsMap().
+
